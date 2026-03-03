@@ -1,0 +1,333 @@
+import telebot
+from telebot import types
+import sqlite3
+from datetime import datetime
+from typing import Dict, List, Tuple, Optional
+
+# Конфигурация
+CONFIG = {
+    'BOT_TOKEN': '8644645249:AAGZYtvYnjzEMF20bUv6PNPmJxn0wgYxqYc',
+    'PROVIDER_TOKEN': '',
+    'ADMIN_ID': 1471378531,
+    'CHANNEL_LINK': 'https://t.me/CIVIKON'
+}
+
+# Товары (name, base_price, description, photo_file_id, item_type, variants)
+ITEMS: List[Tuple[str, int, str, str, str, Optional[Dict[str, int]]]] = [
+    ('Кулон-щупальце', 0, """В этого бота не загрузить все мои работы, но это не проблема. 
+Если у вас есть идея или пример кулона, просто напишите или покажите — и я возьму её в работу. 
+А может, в моём канале уже есть работа, которая вам откликнулась, и вы хотели бы что-то похожее. 
+Пишите, я на связи 🐱""", 'AgACAgIAAxk...', 'custom_price', None),
+    
+    ('Кулон-лёд', 0, 'Эпоксидная смола, в сердце работы можно добавить предмет на ваше усмотрение', 'AgACAgIAAxk...', 'sizes', {'Маленький': 700, 'Стандартный': 800, 'Большой': 900}),
+    
+    ('Картина-Nutella', 2700, 'Банка настоящей нутеллы, разбитая в дребезги', 'AgACAgIAAxk...', 'standard_custom', None),
+    
+    ('Картина стрижамент-водка', 3800, 'Бутылка настоящего алкоголя, разбитая на осколки', 'AgACAgIAAxk...', 'standard_custom', None)
+]
+
+# Инициализация
+bot = telebot.TeleBot(CONFIG['BOT_TOKEN'])
+
+# 🔥 DEBUG ФУНКЦИЯ - ПОЛУЧАЕТ file_id фото
+@bot.message_handler(content_types=['photo'])
+def debug_photo(message):
+    """🔥 ПОКАЗЫВАЕТ file_id ВСЕХ фото"""
+    file_id = message.photo[-1].file_id  # Берем САМОЕ БОЛЬШОЕ фото
+    print(f"🔥 PHOTO file_id: {file_id}")
+    print(f"📱 Отправил: @{message.from_user.username}")
+    
+    bot.reply_to(message, f"✅ **File ID скопирован!**\n`{file_id}`\n\n*Вставьте этот ID в ITEMS!*", parse_mode='Markdown')
+
+db = sqlite3.connect('shop.db', check_same_thread=False)
+db.execute('''CREATE TABLE IF NOT EXISTS cart (user_id INT, item TEXT, variant TEXT, price INT, qty INT DEFAULT 1)''')
+db.execute('''CREATE TABLE IF NOT EXISTS orders (user_id INT, items TEXT, total INT, date TEXT)''')
+db.commit()
+
+# Глобальные состояния
+user_data: Dict[int, Dict] = {}
+
+def get_user_data(user_id: int) -> Dict:
+    """Получение/создание данных пользователя"""
+    if user_id not in user_data:
+        user_data[user_id] = {'cart': [], 'state': None, 'msg_id': None}
+    return user_data[user_id]
+
+def update_message(user_id: int, text: str, markup: types.InlineKeyboardMarkup = None) -> None:
+    """Универсальное обновление текста"""
+    data = get_user_data(user_id)
+    if data['msg_id']:
+        try:
+            bot.edit_message_text(text, user_id, data['msg_id'], reply_markup=markup)
+        except:
+            pass
+
+def show_product_photo(user_id: int, photo_id: str, caption: str, markup: types.InlineKeyboardMarkup):
+    """📸 НАДЕЖНАЯ отправка фото товара"""
+    data = get_user_data(user_id)
+    
+    try:
+        # Отправляем НОВОЕ фото
+        msg = bot.send_photo(user_id, photo_id, caption, reply_markup=markup, parse_mode='Markdown')
+        data['msg_id'] = msg.message_id
+        
+        # Удаляем старое сообщение
+        if data.get('old_msg_id') and data['old_msg_id'] != data['msg_id']:
+            try:
+                bot.delete_message(user_id, data['old_msg_id'])
+            except:
+                pass
+        data['old_msg_id'] = data['msg_id']
+        
+    except Exception as e:
+        print(f"❌ Ошибка фото {photo_id}: {e}")
+        # Fallback на текст
+        update_message(user_id, caption.replace('*', ''), markup)
+
+def get_catalog_markup() -> types.InlineKeyboardMarkup:
+    """Каталог товаров"""
+    markup = types.InlineKeyboardMarkup()
+    for i, (name, *_) in enumerate(ITEMS):
+        markup.add(types.InlineKeyboardButton(name, callback_data=f'view_{i}'))
+    markup.row(
+        types.InlineKeyboardButton('🛒 Корзина', callback_data='cart'),
+        types.InlineKeyboardButton('📞 Контакты', callback_data='contacts')
+    )
+    return markup
+
+def get_item_markup(idx: int) -> types.InlineKeyboardMarkup:
+    """Кнопки для конкретного товара"""
+    name, price, _, _, item_type, variants = ITEMS[idx]
+    markup = types.InlineKeyboardMarkup()
+    
+    if item_type == 'custom_price':
+        markup.add(types.InlineKeyboardButton('💬 Обсудить детали', callback_data=f'custom_price_{idx}'))
+    elif item_type == 'sizes':
+        for size, size_price in variants.items():
+            markup.add(types.InlineKeyboardButton(f'{size} ({size_price}₽)', callback_data=f'add_{idx}_{size}_{size_price}'))
+    elif item_type == 'standard_custom':
+        markup.add(types.InlineKeyboardButton('✅ Стандарт', callback_data=f'add_{idx}_Стандарт_{price}'))
+        markup.add(types.InlineKeyboardButton('✨ Договорной размер', callback_data=f'custom_{idx}'))
+    
+    markup.add(types.InlineKeyboardButton('🔙 Назад', callback_data='show_catalog'))
+    return markup
+
+@bot.message_handler(commands=['start'])
+def start(message):
+    data = get_user_data(message.from_user.id)
+    msg = bot.send_message(
+        message.chat.id, 
+        f'🎨 Добро пожаловать в магазин CIVIKO!\nСмотри каталог ниже.\nКанал: {CONFIG["CHANNEL_LINK"]}',
+        reply_markup=get_catalog_markup()
+    )
+    data['msg_id'] = msg.message_id
+
+@bot.callback_query_handler(func=lambda call: call.data == 'show_catalog')
+@bot.callback_query_handler(func=lambda call: call.data == 'contacts')
+def navigate(call):
+    user_id = call.from_user.id
+    if call.data == 'contacts':
+        update_message(user_id, f'📞 @Ciivik\nДоставка: СДЭК/Почта РФ\nКанал: {CONFIG["CHANNEL_LINK"]}')
+    else:
+        update_message(user_id, f'🎨 Добро пожаловать в магазин CIVIKO!\nСмотри каталог ниже.\nКанал: {CONFIG["CHANNEL_LINK"]}', get_catalog_markup())
+    bot.answer_callback_query(call.id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('view_'))
+def show_item(call):
+    """📸 ПОКАЗЫВАЕТ ТОВАР С ФОТО"""
+    idx = int(call.data.split('_')[1])
+    name, price, desc, photo_id, item_type, _ = ITEMS[idx]
+    caption = f'*{name}*\n💰 {price or "Договорная"}₽\n\n{desc}'
+    
+    show_product_photo(call.from_user.id, photo_id, caption, get_item_markup(idx))
+    bot.answer_callback_query(call.id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith(('add_', 'custom_price_', 'custom_')))
+def handle_item_action(call):
+    parts = call.data.split('_')
+    user_id = call.from_user.id
+    data = get_user_data(user_id)
+    
+    if parts[0] == 'add':
+        idx, variant, price = int(parts[1]), parts[2], int(parts[3])
+        name = ITEMS[idx][0]
+        data['cart'].append({'name': name, 'price': price, 'variant': variant})
+        
+        markup = types.InlineKeyboardMarkup().row(
+            types.InlineKeyboardButton('🛒 Корзина', callback_data='cart'),
+            types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog')
+        )
+        update_message(user_id, f'✅ "{name} ({variant})" за {price}₽ добавлено!', markup)
+        bot.answer_callback_query(call.id, f'✅ Добавлено: {name}')
+    
+    else:  # custom_price
+        idx = int(parts[-1])
+        name = ITEMS[idx][0]
+        data['state'] = {'action': 'custom_price', 'item_idx': idx, 'item_name': name}
+        markup = types.InlineKeyboardMarkup().row(
+            types.InlineKeyboardButton('❌ Отмена', callback_data='cancel_custom'),
+            types.InlineKeyboardButton('🔙 Назад', callback_data='show_catalog')
+        )
+        update_message(user_id, f'💬 Сначала обсуди с @Ciivik детали для "{name}", потом напиши цену (например: 3500):', markup)
+
+@bot.callback_query_handler(func=lambda call: call.data == 'cancel_custom')
+def cancel_custom(call):
+    get_user_data(call.from_user.id)['state'] = None
+    update_message(call.from_user.id, '❌ Отменено. Выбери товар в каталоге:', 
+                  types.InlineKeyboardMarkup().add(types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog')))
+    bot.answer_callback_query(call.id)
+
+@bot.callback_query_handler(func=lambda call: call.data in ('cart', 'clear_cart'))
+def cart_handler(call):
+    user_id = call.from_user.id
+    data = get_user_data(user_id)
+    
+    if call.data == 'clear_cart':
+        data['cart'] = []
+        update_message(user_id, '🗑️ Корзина очищена!', 
+                      types.InlineKeyboardMarkup().add(types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog')))
+        bot.answer_callback_query(call.id, '✅ Корзина очищена!')
+        return
+    
+    cart = data['cart']
+    if not cart:
+        update_message(user_id, '🛒 Корзина пуста.', 
+                      types.InlineKeyboardMarkup().add(types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog')))
+        bot.answer_callback_query(call.id)
+        return
+    
+    total = sum(item['price'] for item in cart)
+    cart_text = '\n'.join([f"• {item['name']} ({item['variant']}) — {item['price']}₽" for item in cart])
+    
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton('💳 Оплатить', callback_data='pay'),
+        types.InlineKeyboardButton('🗑️ Очистить', callback_data='clear_cart')
+    )
+    markup.add(types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog'))
+    
+    update_message(user_id, f'🛒 Корзина:\n{cart_text}\n\n💰 Итого: {total}₽', markup)
+    bot.answer_callback_query(call.id)
+
+@bot.callback_query_handler(func=lambda call: call.data == 'pay')
+def process_payment(call):
+    data = get_user_data(call.from_user.id)
+    cart = data['cart']
+    if not cart:
+        bot.answer_callback_query(call.id, 'Корзина пуста!')
+        return
+    
+    prices = [types.LabeledPrice(f"{item['name'][:15]}...", item['price'] * 100) for item in cart]
+    
+    bot.send_invoice(
+        call.message.chat.id, 'Заказ CIVIKO', 'Ручная работа', 'civiko_order',
+        CONFIG['PROVIDER_TOKEN'], 'RUB', prices, start_parameter='civiko-shop'
+    )
+    bot.answer_callback_query(call.id, 'Счёт отправлен!')
+
+@bot.pre_checkout_query_handler(func=lambda query: True)
+def pre_checkout(query):
+    bot.answer_pre_checkout_query(query.id, ok=True)
+
+@bot.message_handler(content_types=['successful_payment'])
+def successful_payment(message):
+    user_id = message.from_user.id
+    total = message.successful_payment.total_amount // 100
+    data = get_user_data(user_id)
+    cart = data['cart']
+    
+    items = ', '.join([f"{item['name']}({item['variant']})" for item in cart])
+    date = datetime.now().isoformat()
+    
+    db.execute("INSERT INTO orders VALUES (?, ?, ?, ?)", (user_id, items, total, date))
+    db.commit()
+    
+    bot.send_message(CONFIG['ADMIN_ID'], f'🔔 Заказ!\nКлиент: @{message.from_user.username}\n{items}\n{total}₽')
+    
+    data['state'] = {'action': 'shipping_info', 'items': items, 'total': total}
+    data['cart'] = []
+    
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton('📦 Оформить доставку', callback_data='shipping'),
+        types.InlineKeyboardButton('📞 Самовывоз', callback_data='self_pickup')
+    )
+    bot.send_message(user_id, f'✅ Оплата прошла! {total}₽\n📦 Товары: {items}\n\nВыбери способ получения:', reply_markup=markup)
+
+@bot.message_handler(func=lambda m: True)
+def handle_text(message):
+    user_id = message.from_user.id
+    data = get_user_data(user_id)
+    
+    if data['state'] and data['state'].get('action') == 'custom_price':
+        try:
+            price = int(message.text)
+            idx = data['state']['item_idx']
+            name = data['state']['item_name']
+            data['cart'].append({'name': name, 'price': price, 'variant': 'Договорная'})
+            data['state'] = None
+            
+            markup = types.InlineKeyboardMarkup().row(
+                types.InlineKeyboardButton('🛒 Корзина', callback_data='cart'),
+                types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog')
+            )
+            if data['msg_id']:
+                bot.edit_message_text(f'✅ "{name}" добавлен в корзину за {price}₽!', user_id, data['msg_id'], reply_markup=markup)
+            else:
+                bot.send_message(user_id, f'✅ "{name}" добавлен в корзину за {price}₽!', reply_markup=markup)
+        except ValueError:
+            if data['msg_id']:
+                bot.edit_message_text('❌ Введите число (например: 3500)', user_id, data['msg_id'])
+    else:
+        if data['msg_id']:
+            bot.edit_message_text('Используйте кнопки или /start', user_id, data['msg_id'])
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('delivery_') or call.data in ('shipping', 'self_pickup', 'cancel_order'))
+def handle_shipping(call):
+    user_id = call.from_user.id
+    data = get_user_data(user_id)
+    
+    if call.data == 'cancel_order':
+        data['state'] = None
+        navigate(call)
+        return
+    
+    if call.data == 'self_pickup':
+        items = data['state']['items']
+        total = data['state']['total']
+        bot.send_message(CONFIG['ADMIN_ID'], f"""🔔 САМОВЫВОЗ!
+👤 @{call.from_user.username}
+📦 {items}
+💰 {total}₽""")
+        update_message(user_id, f'✅ Самовывоз подтверждён!\n📱 Пиши @Ciivik для времени',
+                      types.InlineKeyboardMarkup().add(types.InlineKeyboardButton('🔙 Каталог', callback_data='show_catalog')))
+        data['state'] = None
+        bot.answer_callback_query(call.id)
+        return
+    
+    if call.data == 'shipping':
+        markup = types.InlineKeyboardMarkup()
+        markup.row(
+            types.InlineKeyboardButton('📬 Почта РФ', callback_data='delivery_post'),
+            types.InlineKeyboardButton('🚚 СДЭК', callback_data='delivery_cdek')
+        )
+        markup.add(types.InlineKeyboardButton('❌ Отмена', callback_data='cancel_order'))
+        update_message(user_id, '📦 Выбери способ доставки:', markup)
+    
+    elif call.data.startswith('delivery_'):
+        delivery = 'Почта РФ' if 'post' in call.data else 'СДЭК'
+        data['state']['delivery'] = delivery
+        markup = types.InlineKeyboardMarkup().row(
+            types.InlineKeyboardButton('✅ Готово', callback_data='save_order'),
+            types.InlineKeyboardButton('❌ Отмена', callback_data='cancel_order')
+        )
+        update_message(user_id, f'✅ Доставка: {delivery}\n\nНапиши: Имя, телефон, город, адрес\nПример: "Иван +79123456789 Москва ул.Ленина 15"', markup)
+    
+    bot.answer_callback_query(call.id)
+
+if __name__ == '__main__':
+    print("🚀 Civiko Bot с ФОТО готов!")
+    print("📸 1. Отправьте 4 фото боту")
+    print("📸 2. Скопируйте file_id из ответа")
+    print("📸 3. Вставьте в ITEMS (строки 22-35)")
+    bot.infinity_polling()

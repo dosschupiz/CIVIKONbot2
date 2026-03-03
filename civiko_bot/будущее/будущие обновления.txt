@@ -1,0 +1,118 @@
+Установите в зависимости:
+
+баш
+pip install aiogram
+Сохраните код bot.pyи запустите:
+
+баш
+python bot.py
+Как использовать продукцию:
+В словаре PRODUCTSновый блок:
+
+питон
+"6": {
+    "name": "Новый товар",
+    "desc": "Описание",
+    "price": 1000,
+    "photo": "file_id_фото",
+    "type": "standard_custom"  # или "sizes", "custom_price"
+}
+Место для ЮKassa (добавить в кассу):
+питон
+# Заменить заглушку в checkout функции
+prices = [LabeledPrice(label=item["name"], amount=item["price"]*100) for item in user_data.cart.values()]
+await bot.send_invoice(
+    chat_id=user_id,
+    title="Заказ из магазина",
+    description="Оплата заказа",
+    provider_token=PROVIDER_TOKEN,
+    currency="RUB",
+    prices=prices,
+    start_parameter="order"
+)
+Бот полностью готов к работе! Все функции реализованы на вашем ТЗ. Легко переносить товары и медиа. Кнопка «назад» работает везде.
+
+
+"6": {
+    "name": "Новый товар",
+    "desc": "Описание товара",
+    "photos": [
+        "file_id_1",
+        "file_id_2", 
+        "file_id_3",
+        "file_id_4"  # ← Только это фото получит описание
+    ],
+    "type": "custom_price"
+}
+
+
+
+
+Подключение RoboKassa к боту (через @BotFather):
+текст
+1. Откройте @BotFather
+2. /mybots → выберите вашего бота
+3. Payments → Connect RoboKassa
+4. Нажмите "Подключить" → диалог с @RobokassaPaymentBot
+5. Введите ID магазина RoboKassa
+6. Получите PROVIDER_TOKEN
+2. В коде замените только этот символ:
+питон
+PROVIDER_TOKEN = 'ВАШ_TOKEN_ОТ_ROBOKASSA'  # Вместо ЮKassa
+3. В функции checkoutзамените заглушку на:
+питон
+@dp.callback_query(F.data == "checkout")
+async def checkout(callback: CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    user_data = get_user_data(user_id)
+    
+    if not user_data.cart:
+        await callback.answer("Корзина пуста!", show_alert=True)
+        return
+    
+    # Формируем товары для счета
+    prices = []
+    for item in user_data.cart.values():
+        prices.append(LabeledPrice(label=item["name"], amount=item["price"] * 100))  # В копейках
+    
+    total = sum(item["price"] * 100 for item in user_data.cart.values())
+    
+    await bot.send_invoice(
+        chat_id=user_id,
+        title="🛒 Заказ из магазина ручных работ",
+        description="Оплата вашего заказа",
+        payload=f"order_{user_id}_{int(asyncio.get_event_loop().time())}",  # Уникальный ID
+        provider_token=PROVIDER_TOKEN,  # Ваш RoboKassa токен
+        currency="RUB",
+        prices=prices,
+        start_parameter="shop_order"
+    )
+    await callback.answer()
+4. Загрузите платежные системы (добавьте в конце кода):
+питон
+@dp.pre_checkout_query()
+async def process_pre_checkout_query(pre_checkout_q: PreCheckoutQuery):
+    await bot.answer_pre_checkout_query(pre_checkout_q.id, ok=True)
+
+@dp.message(F.successful_payment)
+async def successful_payment(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+    user_data = get_user_data(user_id)
+    
+    # Переход к доставке после оплаты
+    total = sum(item["price"] for item in user_data.cart.values())
+    await message.answer(
+        f"✅ Оплата прошла успешно!\n💰 Сумма: {total}₽\n\n"
+        "Теперь укажите данные для доставки:",
+        reply_markup=InlineKeyboardBuilder().row(
+            InlineKeyboardButton(text="➡️ Данные доставки", callback_data="delivery_start")
+        ).as_markup()
+    )
+Итог:
+Тот же код работает с любым провайдером (ЮKassa, RoboKassa, PayMaster...)
+
+Изменить только PROVIDER_TOKEN
+
+Telegram сам покажет кнопку оплаты с вашим провайдером
+
+RoboKassa уже поддерживает Telegram нативно - никаких доп. библиотеки! 🚀
